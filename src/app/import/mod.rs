@@ -1093,6 +1093,7 @@ impl ImportDialog {
                         Select::new(&self.encoding_select)
                             .small()
                             .w_full()
+                            .highlight_matches(true)
                             .accessibility_label(tr!("Encoding")),
                     ),
             )
@@ -1142,6 +1143,7 @@ impl ImportDialog {
                             Select::new(&self.table_select)
                                 .small()
                                 .w_full()
+                                .highlight_matches(true)
                                 .placeholder(tr!("Choose a table"))
                                 .accessibility_label(tr!("Table to import into")),
                         ),

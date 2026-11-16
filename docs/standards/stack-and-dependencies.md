@@ -5,7 +5,7 @@
 | Area | Choice | Notes |
 | --- | --- | --- |
 | Language | Rust stable, edition 2024, minimum 1.95 | The minimum is checked in CI (`msrv` job) |
-| UI | GPUI through `gpui-kit` 0.9 (`gpui-pre-*` crates, `gpui-component`) | [D-0001](../decisions/architecture.md#d-0001). `gpui-kit` pins a matching set of GPUI crates; upgrade them together |
+| UI | GPUI through `gpui-kit` 0.10 (`gpui-pre-*` crates, `gpui-component`) | [D-0001](../decisions/architecture.md#d-0001). `gpui-kit` pins a matching set of GPUI crates; upgrade them together |
 | Async runtime | Tokio 1, multi-thread, owned by `backend::run` | GPUI's own executors drive the UI; Tokio drives I/O |
 | PostgreSQL, MySQL, SQLite (local storage and the SQLite driver) | SQLx 0.9 without default features, `runtime-tokio`, rustls with native roots; `sqlite` with its bundled SQLite | [D-0002](../decisions/drivers.md#d-0002), [D-0003](../decisions/persistence.md#d-0003), [D-0027](../decisions/drivers.md#d-0027). Another SQLite binding (`rusqlite`) cannot be linked beside it. Every SQLx crate is patched to a fork pinned to one revision (0.9.0 plus readers of the transaction state, and `libsqlite3-sys` up to 0.39 for SQLite 3.54), allowed in `deny.toml`, until a release has those readers ([D-0030](../decisions/drivers.md#d-0030)) |
 | Databricks | `reqwest` 0.12 with rustls, plus the Databricks CLI as an external program | [D-0005](../decisions/drivers.md#d-0005) |
