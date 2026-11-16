@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const FRAME: Duration = Duration::from_millis(16);
 
 const TOKEN_ROW: f32 = 64.;
+const ACTIVITY_ROW: f32 = 30.;
 const NAME_LIMIT: usize = 60;
 
 /// Control characters and bidirectional marks as visible escapes.
@@ -227,6 +228,57 @@ fn kib(bytes: usize) -> String {
         let value = bytes as f64 / 1024.0;
         tr!("{0} KiB", format!("{value:.1}"))
     }
+}
+
+fn outcome_color(outcome: Outcome) -> u32 {
+    match outcome {
+        Outcome::Sent => colors().mint,
+        Outcome::Declined => colors().red,
+        Outcome::NotSent | Outcome::Withheld | Outcome::TimedOut | Outcome::Busy => colors().amber,
+        Outcome::Cancelled | Outcome::Paused => colors().muted,
+    }
+}
+
+/// When an Activity row was written, on this computer's clock:
+/// `2026-11-16 14:32:05`. A fixed time, so the list does not change while
+/// it is read.
+fn activity_time(at: jovru::automation::UtcMillis, zone: &jiff::tz::TimeZone) -> String {
+    jiff::Timestamp::from_millisecond(at.0)
+        .map(|stamp| {
+            stamp
+                .to_zoned(zone.clone())
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| "—".to_owned())
+}
+
+/// One Activity row as drawn, computed when the activity changes.
+struct ShownActivity {
+    time: String,
+    tool: &'static str,
+    arguments: String,
+    outcome: Outcome,
+    size: String,
+}
+
+/// The Activity rows to draw, newest first.
+fn shown_activity(entries: &[ActivityEntry], zone: &jiff::tz::TimeZone) -> Vec<ShownActivity> {
+    entries
+        .iter()
+        .rev()
+        .map(|entry| ShownActivity {
+            time: activity_time(entry.logged_at, zone),
+            tool: entry.tool.as_str(),
+            arguments: if entry.tool.is_cache() {
+                show_controls(&entry.arguments).replace(['\n', '\t'], " ")
+            } else {
+                String::new()
+            },
+            outcome: entry.outcome,
+            size: kib(entry.byte_length),
+        })
+        .collect()
 }
 
 fn clock(deadline: Instant) -> String {
@@ -1398,7 +1450,7 @@ struct ShownGroup {
 struct RequestsView {
     endpoint: Option<McpEndpoint>,
     groups: Vec<ShownGroup>,
-    activity: Vec<ActivityEntry>,
+    activity: Vec<ShownActivity>,
     running_since: HashMap<CardId, Instant>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -1505,7 +1557,8 @@ impl RequestsView {
             });
         }
         self.groups = groups;
-        self.activity = activity;
+        let zone = jiff::tz::TimeZone::try_system().unwrap_or(jiff::tz::TimeZone::UTC);
+        self.activity = shown_activity(&activity, &zone);
         self.follow(cx);
         cx.notify();
     }
@@ -1818,34 +1871,49 @@ impl RequestsView {
 
     fn activity_row(&self, index: usize) -> Option<Stateful<Div>> {
         let entry = self.activity.get(index)?;
-        let ago = entry.at.elapsed().as_secs();
-        let line = if entry.tool.is_cache() && !entry.arguments.is_empty() {
-            tr!(
-                "{0} s ago  {1} {2} · {3} · {4}",
-                ago,
-                entry.tool.as_str(),
-                show_controls(&entry.arguments),
-                outcome_label(entry.outcome),
-                kib(entry.byte_length)
-            )
-        } else {
-            tr!(
-                "{0} s ago  {1} · {2} · {3}",
-                ago,
-                entry.tool.as_str(),
-                outcome_label(entry.outcome),
-                kib(entry.byte_length)
-            )
-        };
+        let color = outcome_color(entry.outcome);
         Some(
-            div()
+            row()
                 .id(("mcp-activity", index))
-                .h(px(28.))
+                .h(px(ACTIVITY_ROW))
                 .px_2()
-                .truncate()
+                .gap_3()
+                .rounded(px(4.))
+                .hover(|style| style.bg(rgb(colors().hover)))
                 .text_size(px(12.))
-                .text_color(rgb(colors().muted))
-                .child(line),
+                .child(dot(color))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(fonts().mono.clone())
+                        .text_color(rgb(colors().faint))
+                        .child(entry.time.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(fonts().mono.clone())
+                        .text_color(rgb(colors().text))
+                        .child(entry.tool),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(colors().muted))
+                        .child(entry.arguments.clone()),
+                )
+                .child(badge(outcome_label(entry.outcome), color))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(64.))
+                        .flex()
+                        .justify_end()
+                        .text_color(rgb(colors().faint))
+                        .child(entry.size.clone()),
+                ),
         )
     }
 }
@@ -1937,11 +2005,35 @@ impl Render for RequestsView {
                             .min_h(px(120.))
                             .border_t_1()
                             .border_color(rgb(colors().border))
-                            .p_2()
-                            .gap_1()
-                            .child(label(tr!("Activity (this session)")))
+                            .px_2()
+                            .pt_3()
+                            .pb_2()
+                            .gap_2()
+                            .child(
+                                row()
+                                    .px_2()
+                                    .child(icon(I::Clock, colors().muted))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(tr!("Activity")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(colors().faint))
+                                            .child(tr!("this session, newest first")),
+                                    )
+                                    .when(!self.activity.is_empty(), |s| {
+                                        s.child(div().flex_1()).child(badge(
+                                            self.activity.len().to_string(),
+                                            colors().muted,
+                                        ))
+                                    }),
+                            )
                             .when(self.activity.is_empty(), |s| {
-                                s.child(label(tr!("No activity yet.")))
+                                s.child(div().px_2().child(label(tr!("No activity yet."))))
                             })
                             .when(!self.activity.is_empty(), |s| {
                                 s.child(
@@ -2796,8 +2888,49 @@ impl Render for TokenView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExpiryChoice, expires_at, prefix, show_controls, utc_date};
-    use jovru::mcp::McpTokenId;
+    use super::{
+        ExpiryChoice, activity_time, expires_at, prefix, show_controls, shown_activity, utc_date,
+    };
+    use jovru::automation::UtcMillis;
+    use jovru::mcp::{ActivityEntry, McpTokenId, Outcome, ToolName};
+    use std::time::Instant;
+
+    fn entry(tool: ToolName, arguments: &str, logged_at: i64) -> ActivityEntry {
+        ActivityEntry {
+            token: McpTokenId::parse("abcdefghij").expect("a valid id"),
+            tool,
+            outcome: Outcome::Sent,
+            byte_length: 2048,
+            at: Instant::now(),
+            logged_at: UtcMillis(logged_at),
+            arguments: arguments.to_owned(),
+            purpose: String::new(),
+            answer: String::new(),
+        }
+    }
+
+    #[test]
+    fn activity_shows_a_fixed_time_newest_first() {
+        crate::app::source_text();
+        let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(-3));
+        // 2026-11-16 17:32:05 UTC.
+        let at = 1_794_850_325_000;
+        assert_eq!(activity_time(UtcMillis(at), &zone), "2026-11-16 14:32:05");
+        let rows = shown_activity(
+            &[
+                entry(ToolName::DescribeRelation, "orders\nlines", at),
+                entry(ToolName::RunQuery, "SELECT 1", at + 61_000),
+            ],
+            &zone,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].time, "2026-11-16 14:33:06");
+        assert_eq!(rows[0].tool, "run_query");
+        assert_eq!(rows[0].arguments, "");
+        assert_eq!(rows[1].tool, "describe_relation");
+        assert_eq!(rows[1].arguments, "orders lines");
+        assert_eq!(rows[1].size, "2.0 KiB");
+    }
 
     #[test]
     fn controls_and_bidi_marks_are_visible_escapes() {

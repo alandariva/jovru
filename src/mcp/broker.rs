@@ -18,6 +18,7 @@ use tokio::sync::watch;
 
 use super::registry::ReviewPolicy;
 use super::token::McpTokenId;
+use crate::automation::UtcMillis;
 
 /// How long the user has to answer the card that is at the front.
 pub const DECISION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -279,6 +280,8 @@ pub struct ActivityEntry {
     /// Byte length of the text the client received, or 0 when there was none.
     pub byte_length: usize,
     pub at: Instant,
+    /// The wall-clock time the row was written, for the time Activity shows.
+    pub logged_at: UtcMillis,
     pub arguments: String,
     pub purpose: String,
     pub answer: String,
@@ -292,6 +295,7 @@ impl fmt::Debug for ActivityEntry {
             .field("outcome", &self.outcome)
             .field("byte_length", &self.byte_length)
             .field("at", &self.at)
+            .field("logged_at", &self.logged_at)
             .field("arguments", &REDACTED)
             .field("purpose", &REDACTED)
             .field("answer", &REDACTED)
@@ -1133,6 +1137,7 @@ impl Broker {
             outcome: call.outcome,
             byte_length: call.response.map(str::len).unwrap_or(0),
             at: call.at,
+            logged_at: UtcMillis::now(),
             arguments: call.arguments.to_owned(),
             purpose: call.purpose.to_owned(),
             answer: call.answer.to_owned(),
@@ -1414,6 +1419,8 @@ mod tests {
         assert_eq!(broker.activity()[0].arguments, "pattern *order*");
         assert_eq!(broker.activity()[0].answer, answer);
         assert_eq!(broker.activity()[0].at, now);
+        let logged = broker.activity()[0].logged_at.0;
+        assert!(logged > 0 && logged <= UtcMillis::now().0, "{logged}");
     }
 
     #[test]
