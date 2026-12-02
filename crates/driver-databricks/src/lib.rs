@@ -5,7 +5,10 @@
 pub mod config;
 pub use auth::{CliProfile, list_profiles};
 pub use config::{ComputeKind, DatabricksConfig};
-pub use runtime::{ComputeResource, list_compute};
+pub use runtime::{
+    ClusterState, ClusterStatus, ComputeResource, cluster_status, list_compute, start_cluster,
+    stop_cluster,
+};
 
 use jovru_core::*;
 mod auth;
