@@ -69,7 +69,9 @@ Backups, role administration and server monitoring belong to other tools.
 - **MCP server (optional).** In **Preferences** you can switch on a server
   that listens only on this computer (`127.0.0.1`) while the window is open.
   An MCP client you choose, authenticated by a token you create, can search
-  the metadata cache, describe a table and run a query you approve.
+  the metadata cache, describe a table and run a query you approve. A token
+  can also run read-only statements without asking, after you turn that on
+  and confirm it.
 
 What you can do depends on the driver. The grid says when a result is
 read-only, and why.
@@ -109,7 +111,7 @@ and [Reliability](docs/reference/automation.md#automation-1).
 | PostgreSQL | Supported | Versions 14 and 18 are validated in the full test gate. The TLS mode is part of the connection. |
 | MySQL | Supported | Versions 8.4 and 9.7 are validated in the full test gate. The TLS mode is part of the connection. |
 | SQLite | Supported | An existing database file, opened with the SQLite bundled in the application. **Open read-only** is optional. A missing file is never created. No password. |
-| Databricks | Supported, with an external CLI | An authenticated [Databricks CLI](https://docs.databricks.com/dev-tools/cli/) profile. SQL needs a SQL warehouse or a classic all-purpose cluster that is already running. Metadata uses Unity Catalog. Not validated against a live workspace in CI. |
+| Databricks | Supported, with an external CLI | An authenticated [Databricks CLI](https://docs.databricks.com/dev-tools/cli/) profile. SQL needs a SQL warehouse or a running classic all-purpose cluster, which a query tab can start and stop when you click. Metadata uses Unity Catalog. Not validated against a live workspace in CI. |
 
 PostgreSQL, MySQL and SQLite need nothing installed beside Jovru.
 Databricks needs the CLI on the machine.
@@ -178,12 +180,12 @@ Your own files there, and the data folder, are left as they are. The request
 carries your address and the version. A development build, or a folder the
 application cannot write, offers the release page instead.
 
-The signature's context is the archive's file name. For the 0.5.0 archives,
+The signature's context is the archive's file name. For the 0.6.0 archives,
 with [zipsign](https://crates.io/crates/zipsign) 0.2.2:
 
 ```bash
-zipsign verify zip --context jovru-v0.5.0-windows-x86_64.zip jovru-v0.5.0-windows-x86_64.zip assets/update/release-key.pub
-zipsign verify tar --context jovru-v0.5.0-linux-x86_64.tar.gz jovru-v0.5.0-linux-x86_64.tar.gz assets/update/release-key.pub
+zipsign verify zip --context jovru-v0.6.0-windows-x86_64.zip jovru-v0.6.0-windows-x86_64.zip assets/update/release-key.pub
+zipsign verify tar --context jovru-v0.6.0-linux-x86_64.tar.gz jovru-v0.6.0-linux-x86_64.tar.gz assets/update/release-key.pub
 ```
 
 ### Build from source
@@ -265,7 +267,7 @@ crates fit together is in
 ## Project status
 
 The project is in active development. The latest release is
-[v0.5.0](../../releases/tag/v0.5.0).
+[v0.6.0](../../releases/tag/v0.6.0).
 
 Version 0.2.0 made daily use reliable, including updates from signed
 releases. Version 0.3.0 adds automation while the application is open,
@@ -275,6 +277,8 @@ an optional local MCP server, so an external assistant you choose can use the
 same read-only tools as the in-app assistant. Version 0.5.0 renames the
 application to Jovru, gives the assistant room for longer answers and turns,
 and fixes bugs in the MCP server, grid edits, import and automation.
+Version 0.6.0 starts and stops a Databricks classic cluster from the query
+tab, and lets an MCP token run read-only statements without asking.
 
 Windows is the primary platform. Linux is validated on Ubuntu 24.04 with
 X11. Wayland and macOS are not validated. Behavior can change between
