@@ -92,3 +92,20 @@ window is open, the new account type and the `rmcp` dependency.
 - Binding beyond loopback, or TLS: remote access, or a certificate to manage.
 - A token in the URL: URLs are logged, stored and shared; the header is the
   only place.
+
+**Amended 2026-12-02 (maintainer): automatic mode for read-only
+statements.** A token may run `run_query` statements that
+`jovru::sql::reads_only` accepts, and send their results, without either
+card ([Tools, review and approval](../reference/assistant.md#tools-review-and-approval)).
+It is off by default, needs `run_query` on and a confirmation, and applies
+on every environment, production included. *Why:* an agent that explores a
+database asks many small reads, and two cards per read made the server
+impractical for that work; statements that write, change structure, lock,
+call routines or change the session still need both approvals.
+`reads_only` is an allow-list that refuses what it cannot read, so an
+unknown statement asks rather than runs. *Cost:* values leave without a
+per-result review, and side-effecting functions inside a `SELECT` are not
+detected. *Rejected:* everything except DDL (a block-list lets data
+changes and anything unrecognized run unseen); skipping only the statement
+card (the result card was the point of the request's friction); excluding
+production connections (the maintainer chose the mode to apply everywhere).

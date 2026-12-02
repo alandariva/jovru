@@ -108,6 +108,10 @@ pub struct TokenRecord {
     pub expires_unix_ms: Option<u64>,
     pub tools: EnabledTools,
     pub review: ReviewPolicy,
+    /// `run_query` statements that [`crate::sql::reads_only`] accepts run
+    /// and send their result without either card. Off by default; any
+    /// other statement still waits for both approvals.
+    pub auto_run_reads: bool,
     pub suspended: Option<String>,
 }
 
@@ -143,6 +147,7 @@ impl TokenRecord {
             expires_unix_ms: expiry_field(fields.get("expires_unix_ms")),
             tools: tools_field(fields.get("tools")),
             review: review_field(fields.get("review")),
+            auto_run_reads: bool_field(fields.get("auto_run_reads"), false),
             suspended: suspended_field(fields.get("suspended")),
         })
     }
@@ -162,6 +167,7 @@ impl TokenRecord {
                 "run_query": self.tools.run_query,
             },
             "review": self.review.key(),
+            "auto_run_reads": self.auto_run_reads,
             "suspended": &self.suspended,
         })
     }
@@ -237,6 +243,7 @@ pub struct TokenDraft {
     pub expires_unix_ms: Option<u64>,
     pub tools: EnabledTools,
     pub review: ReviewPolicy,
+    pub auto_run_reads: bool,
     pub token: McpToken,
 }
 
@@ -419,6 +426,7 @@ where
             expires_unix_ms: draft.expires_unix_ms,
             tools: draft.tools,
             review: draft.review,
+            auto_run_reads: draft.auto_run_reads,
             suspended: None,
         });
         if let Err(error) = self.store_settings(next).await {
@@ -588,6 +596,10 @@ where
 
     pub async fn set_review(&mut self, id: &McpTokenId, review: ReviewPolicy) -> DriverResult<()> {
         self.update(id, |token| token.review = review).await
+    }
+
+    pub async fn set_auto_run_reads(&mut self, id: &McpTokenId, on: bool) -> DriverResult<()> {
+        self.update(id, |token| token.auto_run_reads = on).await
     }
 
     pub async fn set_name(&mut self, id: &McpTokenId, name: &str) -> DriverResult<()> {
@@ -1000,6 +1012,7 @@ mod tests {
             expires_unix_ms: Some(1_700_000_000_000 + 86_400_000),
             tools: EnabledTools::default(),
             review: ReviewPolicy::EveryCall,
+            auto_run_reads: false,
             token,
         }
     }
@@ -1025,6 +1038,7 @@ mod tests {
             expires_unix_ms: Some(1_000),
             tools: EnabledTools::default(),
             review: ReviewPolicy::EveryCall,
+            auto_run_reads: false,
             suspended: suspended.map(str::to_owned),
         }
     }
@@ -1290,6 +1304,15 @@ mod tests {
         assert!(!first.tools.search_objects);
         assert!(first.tools.describe_relation);
         assert!(!first.tools.run_query);
+        assert!(!first.auto_run_reads);
+        let not_a_bool = McpSettings::from_value(Some(&json!({
+            "tokens": [{
+                "id": ID_A,
+                "connection_id": ConnectionId::new().to_string(),
+                "auto_run_reads": "yes"
+            }]
+        })));
+        assert!(!not_a_bool.tokens[0].auto_run_reads);
         assert_eq!(first.review, ReviewPolicy::EveryCall);
         assert_eq!(first.suspended.as_deref(), Some("later-version"));
         let second = &settings.tokens[1];
@@ -2031,6 +2054,16 @@ mod tests {
             registry.settings().to_value()["tokens"][0]["review"],
             json!("first-session")
         );
+        assert!(!registry.record(&id).unwrap().auto_run_reads);
+        assert_eq!(
+            registry.settings().to_value()["tokens"][0]["auto_run_reads"],
+            json!(false)
+        );
+        registry.set_auto_run_reads(&id, true).await.unwrap();
+        assert!(registry.record(&id).unwrap().auto_run_reads);
+        let saved = registry.settings().to_value();
+        assert_eq!(saved["tokens"][0]["auto_run_reads"], json!(true));
+        assert!(McpSettings::from_value(Some(&saved)).tokens[0].auto_run_reads);
 
         let error = registry.set_port(0).await.unwrap_err();
         assert_eq!(error.message, "Enter a port between 1 and 65535.");

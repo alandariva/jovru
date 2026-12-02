@@ -130,7 +130,9 @@ The result that reaches the model is bounded in `released.rs`:
 | Hidden column | name and type stay; each value becomes `[hidden]` |
 
 Columns hidden once start hidden in the conversation's next results. Both
-approvals are required in every review mode.
+approvals are required in every review mode. The one exception is an MCP
+token's automatic mode for read-only statements
+([below](#tools-review-and-approval)); the in-app assistant has none.
 
 ## The agentic loop and request review
 
@@ -308,6 +310,7 @@ two tokens.
           "run_query": false
         },
         "review": "every-call",
+        "auto_run_reads": false,
         "suspended": null
       }
     ]
@@ -318,7 +321,8 @@ two tokens.
   lowercase base32 characters is left out. `expires_unix_ms` null (or
   missing) means never; the creation form's default is 30 days, written as a
   timestamp. `review` is `every-call`, `first-session` or `never`; an unknown
-  value reads as `every-call`.
+  value reads as `every-call`. `auto_run_reads` is the automatic mode for
+  read-only statements; anything but `true` reads as off.
 - **Suspension:** a token is suspended (`suspended` is `connection-changed`)
   when the connection's `connections.revision` (it increments on every
   successful save of the profile) or its environment key (`development`,
@@ -350,13 +354,33 @@ Default deny, and approval only in Jovru's window:
   on a card showing the exact text, with **Send answer** or **Don't send**),
   the first cache answer for the token since this process started, or
   never (the text leaves without a card and is listed in Activity).
-- **`run_query`** always needs both in-app approvals, whatever the review
-  mode, in the MCP section's **Requests** tab. It runs in a session of the
+- **`run_query`** needs both in-app approvals, whatever the review mode, in
+  the MCP section's **Requests** tab, unless the token's automatic mode
+  covers the statement (next item). It runs in a session of the
   MCP server's own, never a tab's: one per token, opened on the first
   approved query in the connection's default context, closed on revoke,
   rotate, suspend, after 10 minutes idle, when the profile changes and at
   quit. The purpose is shown as quoted text from the client, never in
   Jovru's wording.
+- **Automatic mode for read-only statements** (`auto_run_reads`, off on
+  every new token, offered only while `run_query` is on, and turned off
+  with it). Turning it on asks for a confirmation that names the
+  connection (**Run without asking on production** on a production
+  connection). While it is on, a statement that `jovru::sql::reads_only`
+  accepts (one statement that starts as a query, `SHOW`, `DESCRIBE` or
+  `EXPLAIN`, and holds no word that writes, locks, calls or changes the
+  session, such as `INSERT`, `INTO`, `FOR UPDATE`, `CALL`, `ANALYZE` or
+  `SET`) runs without the statement card and its result is sent without
+  the result card, with the columns hidden earlier for the token still
+  hidden. It applies on every environment, production included. Any other
+  statement, and any statement whose profile needs a password that is not
+  in memory, gets both cards as before. The statement still queues behind
+  the token's open cards, counts as the token's one open query and shows
+  in **Requests** as running without asking, with **Stop**; Activity marks
+  it **automatic**. The client's `instructions` say that read-only
+  statements run without asking. `reads_only` reads words, not the server:
+  a function with side effects inside a `SELECT` (`nextval`, a user
+  function that writes) is not told apart, which the confirmation says.
 - Cards are answered one at a time per token in arrival order. Each decision
   has a 120-second deadline (`DECISION_TIMEOUT`); a deadline that passes
   closes the card and gives the client an **error result**, never a

@@ -108,6 +108,7 @@ before binding the same port.
         "run_query": false
       },
       "review": "every-call",
+      "auto_run_reads": false,
       "suspended": null
     }
   ]

@@ -513,7 +513,11 @@ as in-app (D-0028 allows them); the card shows them before they leave.
 
 #### 5.5.3 Approval of `run_query`
 
-Both in-app approvals stay, in every review mode:
+Both in-app approvals stay, in every review mode. *Amended 2026-12-02:* a
+token's automatic mode for read-only statements skips both for what
+`jovru::sql::reads_only` accepts; the rules are in the
+[reference](../reference/assistant.md#tools-review-and-approval) and
+[D-0042](../decisions/assistant.md#d-0042).
 
 1. **Refusal before asking.** `run::query_sql` with the connection's
    dialect. A refused call returns the same reason text, flagged as an error

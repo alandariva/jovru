@@ -259,6 +259,8 @@ struct ShownActivity {
     tool: &'static str,
     arguments: String,
     outcome: Outcome,
+    /// Ran and was sent by the token's automatic mode, without a card.
+    automatic: bool,
     size: String,
 }
 
@@ -276,6 +278,7 @@ fn shown_activity(entries: &[ActivityEntry], zone: &jiff::tz::TimeZone) -> Vec<S
                 String::new()
             },
             outcome: entry.outcome,
+            automatic: entry.automatic,
             size: kib(entry.byte_length),
         })
         .collect()
@@ -1655,6 +1658,10 @@ impl RequestsView {
             CardPlace::Front { deadline } => {
                 tr!("{0}  {1}", card.snap.tool.as_str(), clock(deadline))
             }
+            CardPlace::WaitingInLine if card.snap.automatic => tr!(
+                "{0}  runs without asking, waiting in line",
+                card.snap.tool.as_str()
+            ),
             CardPlace::WaitingInLine => tr!("{0}  waiting in line", card.snap.tool.as_str()),
             CardPlace::Running => {
                 let elapsed = self
@@ -1662,7 +1669,15 @@ impl RequestsView {
                     .get(&id)
                     .map(|started| started.elapsed().as_secs())
                     .unwrap_or(0);
-                tr!("{0}  {1} s", card.snap.tool.as_str(), elapsed)
+                if card.snap.automatic {
+                    tr!(
+                        "{0}  running without asking  {1} s",
+                        card.snap.tool.as_str(),
+                        elapsed
+                    )
+                } else {
+                    tr!("{0}  {1} s", card.snap.tool.as_str(), elapsed)
+                }
             }
         };
         let body = self.card_body(group, card, cx);
@@ -1904,6 +1919,9 @@ impl RequestsView {
                         .text_color(rgb(colors().muted))
                         .child(entry.arguments.clone()),
                 )
+                .when(entry.automatic, |s| {
+                    s.child(badge(tr!("automatic"), colors().muted))
+                })
                 .child(badge(outcome_label(entry.outcome), color))
                 .child(
                     div()
@@ -2079,6 +2097,7 @@ struct TokenView {
     expiry: ExpiryChoice,
     tools: EnabledTools,
     review: ReviewPolicy,
+    auto_run_reads: bool,
     connections: Vec<SavedConnection>,
     existing_names: Vec<String>,
     endpoint: Option<McpEndpoint>,
@@ -2131,6 +2150,7 @@ impl TokenView {
                 None,
             ),
         };
+        let auto_run_reads = record.as_ref().is_some_and(|record| record.auto_run_reads);
         Self {
             phase,
             id,
@@ -2143,6 +2163,7 @@ impl TokenView {
             expiry: ExpiryChoice::Days30,
             tools,
             review,
+            auto_run_reads,
             connections,
             existing_names,
             endpoint,
@@ -2198,6 +2219,7 @@ impl TokenView {
                 }
                 self.tools = record.tools;
                 self.review = record.review;
+                self.auto_run_reads = record.auto_run_reads;
             } else if matches!(self.phase, Phase::Record) {
                 self.revoked = true;
             }
@@ -2252,6 +2274,7 @@ impl TokenView {
         let expires = expires_at(self.expiry, unix_now_ms());
         let tools = self.tools;
         let review = self.review;
+        let auto_run_reads = self.auto_run_reads;
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -2266,6 +2289,7 @@ impl TokenView {
                         expires_unix_ms: expires,
                         tools,
                         review,
+                        auto_run_reads,
                     })
                     .await
             })
@@ -2440,6 +2464,65 @@ impl TokenView {
             });
         })
         .detach();
+    }
+
+    fn save_auto_run_reads(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.auto_run_reads = on;
+        let (Some(endpoint), Some(id)) = (self.endpoint.clone(), self.id) else {
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |weak, cx| {
+            let result =
+                jovru::backend::run(async move { endpoint.set_auto_run_reads(id, on).await }).await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.error = Some(error.to_string());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_auto_run_reads(&mut self, on: bool, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Form) {
+            self.auto_run_reads = on;
+            cx.notify();
+        } else {
+            self.save_auto_run_reads(on, cx);
+        }
+    }
+
+    fn ask_auto_run_reads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.selected().cloned() else {
+            self.error = Some(tr!("Choose a connection.").to_owned());
+            cx.notify();
+            return;
+        };
+        let production = connection.environment == Some(Environment::Production);
+        let view = cx.entity().downgrade();
+        confirm(
+            window,
+            cx,
+            Confirmation {
+                title: tr!("Run read-only queries without asking?").to_owned(),
+                description: tr!(
+                    "Statements that only read (SELECT, WITH, SHOW, DESCRIBE, EXPLAIN without ANALYZE) will run on {0} and their results will be sent to the client without a card. Functions with side effects cannot be told apart. Any other statement still waits for you.",
+                    connection.name
+                ),
+                ok: if production {
+                    tr!("Run without asking on production")
+                } else {
+                    tr!("Run without asking")
+                },
+                cancel: tr!("Keep asking"),
+                focus: ConfirmFocus::Dialog,
+            },
+            move |_, cx| {
+                let _ = view.update(cx, |this, cx| this.set_auto_run_reads(true, cx));
+            },
+        );
     }
 
     fn save_expiry(&mut self, choice: ExpiryChoice, cx: &mut Context<Self>) {
@@ -2642,6 +2725,9 @@ impl TokenView {
             .when(!super::demo::enabled(), |s| {
                 s.child(self.run_query_switch(cx))
             })
+            .when(!super::demo::enabled() && self.tools.run_query, |s| {
+                s.child(self.auto_run_reads_switch(cx))
+            })
             .child(label(tr!("Review")))
             .child(
                 row()
@@ -2711,13 +2797,18 @@ impl TokenView {
 
     fn run_query_switch(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let on = self.tools.run_query;
+        let title = if on && self.auto_run_reads {
+            tr!("Run queries (asks you for anything but a read)")
+        } else {
+            tr!("Run queries (asks you each time)")
+        };
         button(
             "mcp-tool-run",
             if on { I::SquareCheck } else { I::Square },
-            tr!("Run queries (asks you each time)"),
+            title,
         )
         .role(Role::CheckBox)
-        .aria_label(tr!("Run queries (asks you each time)"))
+        .aria_label(title)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
         .when(on, |s| s.text_color(rgb(colors().mint)))
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2730,8 +2821,35 @@ impl TokenView {
                 } else {
                     this.save_tools(tools, cx);
                 }
+                // Turning queries off also ends the automatic mode, so
+                // turning them on again asks for every statement.
+                if this.auto_run_reads {
+                    this.set_auto_run_reads(false, cx);
+                }
             } else {
                 this.ask_run_query(window, cx);
+            }
+        }))
+    }
+
+    fn auto_run_reads_switch(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let on = self.auto_run_reads;
+        let title = tr!("Run read-only queries without asking");
+        button(
+            "mcp-tool-run-reads",
+            if on { I::SquareCheck } else { I::Square },
+            title,
+        )
+        .ml_5()
+        .role(Role::CheckBox)
+        .aria_label(title)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .when(on, |s| s.text_color(rgb(colors().amber)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if on {
+                this.set_auto_run_reads(false, cx);
+            } else {
+                this.ask_auto_run_reads(window, cx);
             }
         }))
     }
@@ -2906,6 +3024,7 @@ mod tests {
             arguments: arguments.to_owned(),
             purpose: String::new(),
             answer: String::new(),
+            automatic: false,
         }
     }
 
