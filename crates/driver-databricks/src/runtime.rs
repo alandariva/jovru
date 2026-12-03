@@ -6,7 +6,12 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 mod cluster;
+mod cluster_control;
 mod edit;
+
+pub use cluster_control::{
+    ClusterState, ClusterStatus, cluster_status, start_cluster, stop_cluster,
+};
 
 fn error(code: ErrorCode, message: &str) -> DriverError {
     DriverError::new(code, message)

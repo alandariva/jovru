@@ -104,7 +104,7 @@
 | Automation: a scheduled due time | 60 s of grace: a due time the scheduler reaches later is missed and follows the schedule's missed-time policy |
 | MCP: one cache tool (`search_objects`, `describe_relation`) | 10 s (`TOOL_TIMEOUT`); past it the existing error text is the result |
 | MCP: waiting for the user's decision | 120 s per decision; the card closes and the client gets an error result, nothing sent |
-| MCP: an approved statement | 300 s, `ExecutionOptions`' default; **Stop** cancels; an error preview is sent only if the user sends it |
+| MCP: an approved statement | 300 s, `ExecutionOptions`' default; **Stop** cancels; an error preview is sent only if the user sends it, or at once for a statement the token's automatic mode ran |
 | MCP: reading the token from the vault | 10 s, as passwords; past it the request is HTTP 503 |
 | MCP: writing or removing the token in the vault | 10 s; creation is refused and removal is retried |
 | MCP: reading a request's headers and body | 10 s; the connection is closed |

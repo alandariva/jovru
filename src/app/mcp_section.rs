@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const FRAME: Duration = Duration::from_millis(16);
 
 const TOKEN_ROW: f32 = 64.;
+const ACTIVITY_ROW: f32 = 30.;
 const NAME_LIMIT: usize = 60;
 
 /// Control characters and bidirectional marks as visible escapes.
@@ -227,6 +228,60 @@ fn kib(bytes: usize) -> String {
         let value = bytes as f64 / 1024.0;
         tr!("{0} KiB", format!("{value:.1}"))
     }
+}
+
+fn outcome_color(outcome: Outcome) -> u32 {
+    match outcome {
+        Outcome::Sent => colors().mint,
+        Outcome::Declined => colors().red,
+        Outcome::NotSent | Outcome::Withheld | Outcome::TimedOut | Outcome::Busy => colors().amber,
+        Outcome::Cancelled | Outcome::Paused => colors().muted,
+    }
+}
+
+/// When an Activity row was written, on this computer's clock:
+/// `2026-11-16 14:32:05`. A fixed time, so the list does not change while
+/// it is read.
+fn activity_time(at: jovru::automation::UtcMillis, zone: &jiff::tz::TimeZone) -> String {
+    jiff::Timestamp::from_millisecond(at.0)
+        .map(|stamp| {
+            stamp
+                .to_zoned(zone.clone())
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| "—".to_owned())
+}
+
+/// One Activity row as drawn, computed when the activity changes.
+struct ShownActivity {
+    time: String,
+    tool: &'static str,
+    arguments: String,
+    outcome: Outcome,
+    /// Ran and was sent by the token's automatic mode, without a card.
+    automatic: bool,
+    size: String,
+}
+
+/// The Activity rows to draw, newest first.
+fn shown_activity(entries: &[ActivityEntry], zone: &jiff::tz::TimeZone) -> Vec<ShownActivity> {
+    entries
+        .iter()
+        .rev()
+        .map(|entry| ShownActivity {
+            time: activity_time(entry.logged_at, zone),
+            tool: entry.tool.as_str(),
+            arguments: if entry.tool.is_cache() {
+                show_controls(&entry.arguments).replace(['\n', '\t'], " ")
+            } else {
+                String::new()
+            },
+            outcome: entry.outcome,
+            automatic: entry.automatic,
+            size: kib(entry.byte_length),
+        })
+        .collect()
 }
 
 fn clock(deadline: Instant) -> String {
@@ -1398,7 +1453,7 @@ struct ShownGroup {
 struct RequestsView {
     endpoint: Option<McpEndpoint>,
     groups: Vec<ShownGroup>,
-    activity: Vec<ActivityEntry>,
+    activity: Vec<ShownActivity>,
     running_since: HashMap<CardId, Instant>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -1505,7 +1560,8 @@ impl RequestsView {
             });
         }
         self.groups = groups;
-        self.activity = activity;
+        let zone = jiff::tz::TimeZone::try_system().unwrap_or(jiff::tz::TimeZone::UTC);
+        self.activity = shown_activity(&activity, &zone);
         self.follow(cx);
         cx.notify();
     }
@@ -1602,6 +1658,10 @@ impl RequestsView {
             CardPlace::Front { deadline } => {
                 tr!("{0}  {1}", card.snap.tool.as_str(), clock(deadline))
             }
+            CardPlace::WaitingInLine if card.snap.automatic => tr!(
+                "{0}  runs without asking, waiting in line",
+                card.snap.tool.as_str()
+            ),
             CardPlace::WaitingInLine => tr!("{0}  waiting in line", card.snap.tool.as_str()),
             CardPlace::Running => {
                 let elapsed = self
@@ -1609,7 +1669,15 @@ impl RequestsView {
                     .get(&id)
                     .map(|started| started.elapsed().as_secs())
                     .unwrap_or(0);
-                tr!("{0}  {1} s", card.snap.tool.as_str(), elapsed)
+                if card.snap.automatic {
+                    tr!(
+                        "{0}  running without asking  {1} s",
+                        card.snap.tool.as_str(),
+                        elapsed
+                    )
+                } else {
+                    tr!("{0}  {1} s", card.snap.tool.as_str(), elapsed)
+                }
             }
         };
         let body = self.card_body(group, card, cx);
@@ -1818,34 +1886,52 @@ impl RequestsView {
 
     fn activity_row(&self, index: usize) -> Option<Stateful<Div>> {
         let entry = self.activity.get(index)?;
-        let ago = entry.at.elapsed().as_secs();
-        let line = if entry.tool.is_cache() && !entry.arguments.is_empty() {
-            tr!(
-                "{0} s ago  {1} {2} · {3} · {4}",
-                ago,
-                entry.tool.as_str(),
-                show_controls(&entry.arguments),
-                outcome_label(entry.outcome),
-                kib(entry.byte_length)
-            )
-        } else {
-            tr!(
-                "{0} s ago  {1} · {2} · {3}",
-                ago,
-                entry.tool.as_str(),
-                outcome_label(entry.outcome),
-                kib(entry.byte_length)
-            )
-        };
+        let color = outcome_color(entry.outcome);
         Some(
-            div()
+            row()
                 .id(("mcp-activity", index))
-                .h(px(28.))
+                .h(px(ACTIVITY_ROW))
                 .px_2()
-                .truncate()
+                .gap_3()
+                .rounded(px(4.))
+                .hover(|style| style.bg(rgb(colors().hover)))
                 .text_size(px(12.))
-                .text_color(rgb(colors().muted))
-                .child(line),
+                .child(dot(color))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(fonts().mono.clone())
+                        .text_color(rgb(colors().faint))
+                        .child(entry.time.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(fonts().mono.clone())
+                        .text_color(rgb(colors().text))
+                        .child(entry.tool),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(colors().muted))
+                        .child(entry.arguments.clone()),
+                )
+                .when(entry.automatic, |s| {
+                    s.child(badge(tr!("automatic"), colors().muted))
+                })
+                .child(badge(outcome_label(entry.outcome), color))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(64.))
+                        .flex()
+                        .justify_end()
+                        .text_color(rgb(colors().faint))
+                        .child(entry.size.clone()),
+                ),
         )
     }
 }
@@ -1937,11 +2023,35 @@ impl Render for RequestsView {
                             .min_h(px(120.))
                             .border_t_1()
                             .border_color(rgb(colors().border))
-                            .p_2()
-                            .gap_1()
-                            .child(label(tr!("Activity (this session)")))
+                            .px_2()
+                            .pt_3()
+                            .pb_2()
+                            .gap_2()
+                            .child(
+                                row()
+                                    .px_2()
+                                    .child(icon(I::Clock, colors().muted))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(tr!("Activity")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(colors().faint))
+                                            .child(tr!("this session, newest first")),
+                                    )
+                                    .when(!self.activity.is_empty(), |s| {
+                                        s.child(div().flex_1()).child(badge(
+                                            self.activity.len().to_string(),
+                                            colors().muted,
+                                        ))
+                                    }),
+                            )
                             .when(self.activity.is_empty(), |s| {
-                                s.child(label(tr!("No activity yet.")))
+                                s.child(div().px_2().child(label(tr!("No activity yet."))))
                             })
                             .when(!self.activity.is_empty(), |s| {
                                 s.child(
@@ -1987,6 +2097,7 @@ struct TokenView {
     expiry: ExpiryChoice,
     tools: EnabledTools,
     review: ReviewPolicy,
+    auto_run_reads: bool,
     connections: Vec<SavedConnection>,
     existing_names: Vec<String>,
     endpoint: Option<McpEndpoint>,
@@ -2039,6 +2150,7 @@ impl TokenView {
                 None,
             ),
         };
+        let auto_run_reads = record.as_ref().is_some_and(|record| record.auto_run_reads);
         Self {
             phase,
             id,
@@ -2051,6 +2163,7 @@ impl TokenView {
             expiry: ExpiryChoice::Days30,
             tools,
             review,
+            auto_run_reads,
             connections,
             existing_names,
             endpoint,
@@ -2106,6 +2219,7 @@ impl TokenView {
                 }
                 self.tools = record.tools;
                 self.review = record.review;
+                self.auto_run_reads = record.auto_run_reads;
             } else if matches!(self.phase, Phase::Record) {
                 self.revoked = true;
             }
@@ -2160,6 +2274,7 @@ impl TokenView {
         let expires = expires_at(self.expiry, unix_now_ms());
         let tools = self.tools;
         let review = self.review;
+        let auto_run_reads = self.auto_run_reads;
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -2174,6 +2289,7 @@ impl TokenView {
                         expires_unix_ms: expires,
                         tools,
                         review,
+                        auto_run_reads,
                     })
                     .await
             })
@@ -2348,6 +2464,65 @@ impl TokenView {
             });
         })
         .detach();
+    }
+
+    fn save_auto_run_reads(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.auto_run_reads = on;
+        let (Some(endpoint), Some(id)) = (self.endpoint.clone(), self.id) else {
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |weak, cx| {
+            let result =
+                jovru::backend::run(async move { endpoint.set_auto_run_reads(id, on).await }).await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.error = Some(error.to_string());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_auto_run_reads(&mut self, on: bool, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Form) {
+            self.auto_run_reads = on;
+            cx.notify();
+        } else {
+            self.save_auto_run_reads(on, cx);
+        }
+    }
+
+    fn ask_auto_run_reads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.selected().cloned() else {
+            self.error = Some(tr!("Choose a connection.").to_owned());
+            cx.notify();
+            return;
+        };
+        let production = connection.environment == Some(Environment::Production);
+        let view = cx.entity().downgrade();
+        confirm(
+            window,
+            cx,
+            Confirmation {
+                title: tr!("Run read-only queries without asking?").to_owned(),
+                description: tr!(
+                    "Statements that only read (SELECT, WITH, SHOW, DESCRIBE, EXPLAIN without ANALYZE) will run on {0} and their results will be sent to the client without a card. Functions with side effects cannot be told apart. Any other statement still waits for you.",
+                    connection.name
+                ),
+                ok: if production {
+                    tr!("Run without asking on production")
+                } else {
+                    tr!("Run without asking")
+                },
+                cancel: tr!("Keep asking"),
+                focus: ConfirmFocus::Dialog,
+            },
+            move |_, cx| {
+                let _ = view.update(cx, |this, cx| this.set_auto_run_reads(true, cx));
+            },
+        );
     }
 
     fn save_expiry(&mut self, choice: ExpiryChoice, cx: &mut Context<Self>) {
@@ -2550,6 +2725,9 @@ impl TokenView {
             .when(!super::demo::enabled(), |s| {
                 s.child(self.run_query_switch(cx))
             })
+            .when(!super::demo::enabled() && self.tools.run_query, |s| {
+                s.child(self.auto_run_reads_switch(cx))
+            })
             .child(label(tr!("Review")))
             .child(
                 row()
@@ -2619,13 +2797,18 @@ impl TokenView {
 
     fn run_query_switch(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let on = self.tools.run_query;
+        let title = if on && self.auto_run_reads {
+            tr!("Run queries (asks you for anything but a read)")
+        } else {
+            tr!("Run queries (asks you each time)")
+        };
         button(
             "mcp-tool-run",
             if on { I::SquareCheck } else { I::Square },
-            tr!("Run queries (asks you each time)"),
+            title,
         )
         .role(Role::CheckBox)
-        .aria_label(tr!("Run queries (asks you each time)"))
+        .aria_label(title)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
         .when(on, |s| s.text_color(rgb(colors().mint)))
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2638,8 +2821,35 @@ impl TokenView {
                 } else {
                     this.save_tools(tools, cx);
                 }
+                // Turning queries off also ends the automatic mode, so
+                // turning them on again asks for every statement.
+                if this.auto_run_reads {
+                    this.set_auto_run_reads(false, cx);
+                }
             } else {
                 this.ask_run_query(window, cx);
+            }
+        }))
+    }
+
+    fn auto_run_reads_switch(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let on = self.auto_run_reads;
+        let title = tr!("Run read-only queries without asking");
+        button(
+            "mcp-tool-run-reads",
+            if on { I::SquareCheck } else { I::Square },
+            title,
+        )
+        .ml_5()
+        .role(Role::CheckBox)
+        .aria_label(title)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .when(on, |s| s.text_color(rgb(colors().amber)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if on {
+                this.set_auto_run_reads(false, cx);
+            } else {
+                this.ask_auto_run_reads(window, cx);
             }
         }))
     }
@@ -2796,8 +3006,50 @@ impl Render for TokenView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExpiryChoice, expires_at, prefix, show_controls, utc_date};
-    use jovru::mcp::McpTokenId;
+    use super::{
+        ExpiryChoice, activity_time, expires_at, prefix, show_controls, shown_activity, utc_date,
+    };
+    use jovru::automation::UtcMillis;
+    use jovru::mcp::{ActivityEntry, McpTokenId, Outcome, ToolName};
+    use std::time::Instant;
+
+    fn entry(tool: ToolName, arguments: &str, logged_at: i64) -> ActivityEntry {
+        ActivityEntry {
+            token: McpTokenId::parse("abcdefghij").expect("a valid id"),
+            tool,
+            outcome: Outcome::Sent,
+            byte_length: 2048,
+            at: Instant::now(),
+            logged_at: UtcMillis(logged_at),
+            arguments: arguments.to_owned(),
+            purpose: String::new(),
+            answer: String::new(),
+            automatic: false,
+        }
+    }
+
+    #[test]
+    fn activity_shows_a_fixed_time_newest_first() {
+        crate::app::source_text();
+        let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(-3));
+        // 2026-11-16 17:32:05 UTC.
+        let at = 1_794_850_325_000;
+        assert_eq!(activity_time(UtcMillis(at), &zone), "2026-11-16 14:32:05");
+        let rows = shown_activity(
+            &[
+                entry(ToolName::DescribeRelation, "orders\nlines", at),
+                entry(ToolName::RunQuery, "SELECT 1", at + 61_000),
+            ],
+            &zone,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].time, "2026-11-16 14:33:06");
+        assert_eq!(rows[0].tool, "run_query");
+        assert_eq!(rows[0].arguments, "");
+        assert_eq!(rows[1].tool, "describe_relation");
+        assert_eq!(rows[1].arguments, "orders lines");
+        assert_eq!(rows[1].size, "2.0 KiB");
+    }
 
     #[test]
     fn controls_and_bidi_marks_are_visible_escapes() {

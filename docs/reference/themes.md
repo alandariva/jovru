@@ -173,7 +173,10 @@ Hue roles used by charts, connection marks and a few states:
 `scrollbar.background`, `scrollbar.thumb`, `scrollbar.thumb.hover`.
 
 Kit menus and tooltips share `popover` and `popover_foreground`, which are
-filled from `menu.background` and `menu.foreground`. Independent
+filled from `menu.background` and `menu.foreground`. The query match in a
+searchable kit select (`list_highlight_foreground`) is drawn in
+`color.accent`; the kit colours only the text, so `search.match.*` does not
+apply there. Independent
 `tooltip.*` and `dialog.*` tokens are parsed but do not yet have consumers;
 see the deviations below.
 

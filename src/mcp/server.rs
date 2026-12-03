@@ -99,6 +99,7 @@ pub struct CreateToken {
     pub expires_unix_ms: Option<u64>,
     pub tools: EnabledTools,
     pub review: super::ReviewPolicy,
+    pub auto_run_reads: bool,
 }
 
 struct Tasks {
@@ -541,6 +542,7 @@ where
             expires_unix_ms: options.expires_unix_ms,
             tools: options.tools,
             review: options.review,
+            auto_run_reads: options.auto_run_reads,
             token,
         };
         let mut registry = shared.registry.lock().await;
@@ -625,6 +627,20 @@ where
         };
         let mut registry = shared.registry.lock().await;
         registry.set_review(&id, review).await?;
+        *lock(&shared.records) = registry.settings().tokens.clone();
+        Ok(())
+    }
+
+    pub async fn set_auto_run_reads(
+        &self,
+        id: McpTokenId,
+        on: bool,
+    ) -> crate::drivers::DriverResult<()> {
+        let Some(shared) = &self.shared else {
+            return Ok(());
+        };
+        let mut registry = shared.registry.lock().await;
+        registry.set_auto_run_reads(&id, on).await?;
         *lock(&shared.records) = registry.settings().tokens.clone();
         Ok(())
     }
@@ -828,12 +844,36 @@ where
                 }
             }
         }
-        let mut waiters = lock(&self.waiters);
-        let mut pending = lock(&self.pending);
-        for one in settled {
-            pending.remove(&one.card);
-            if let Some(sender) = waiters.remove(&one.card) {
-                let _ = sender.send(Signal::Settled(one));
+        {
+            let mut waiters = lock(&self.waiters);
+            let mut pending = lock(&self.pending);
+            for one in settled {
+                pending.remove(&one.card);
+                if let Some(sender) = waiters.remove(&one.card) {
+                    let _ = sender.send(Signal::Settled(one));
+                }
+            }
+        }
+        // A card that closed may leave an automatic statement at the front.
+        self.start_automatic();
+    }
+
+    /// Runs the automatic statements now at the front of their queues: the
+    /// handler waiting on each card receives its permit, as it would after
+    /// **Run**. A card whose handler is gone is stopped.
+    fn start_automatic(&self) {
+        let permits = lock(&self.broker).start_automatic();
+        for permit in permits {
+            let card = permit.card();
+            // The cancel handle exists before the statement starts, so a
+            // Stop from the Requests tab reaches it.
+            lock(&self.running).entry(card).or_default();
+            let sender = lock(&self.waiters).remove(&card);
+            let started = sender.is_some_and(|sender| sender.send(Signal::Run(permit)).is_ok());
+            if !started {
+                lock(&self.running).remove(&card);
+                let settled = lock(&self.broker).stop(card, Instant::now());
+                self.deliver(settled);
             }
         }
     }
@@ -893,7 +933,14 @@ where
         let shown = shown_name(&face.name, face.environment);
         let title = format!("Jovru — {shown}");
         let mut instructions = format!("This server reads the metadata cache of {shown}.");
-        if record.tools.run_query {
+        if record.tools.run_query && record.auto_run_reads {
+            instructions.push_str(" Statements run only on ");
+            instructions.push_str(&shown);
+            instructions.push_str(
+                ". Read-only statements run and return their result without asking; \
+                 any other statement runs only after the user approves it in Jovru.",
+            );
+        } else if record.tools.run_query {
             instructions.push_str(" Statements run only on ");
             instructions.push_str(&shown);
             instructions.push_str(", and only after the user approves them in Jovru.");
@@ -1771,10 +1818,15 @@ where
         let risky = crate::guard::risk(&sql, dialect).is_some();
         let needs_password =
             McpQueryHost::password_required(&self.shared.data_dir, record.connection_id).await;
+        let automatic = runs_without_asking(record, &sql, dialect, needs_password);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let arrival = {
             let mut broker = lock(&self.shared.broker);
-            let arrival = broker.submit_query(record.id, &sql, purpose, Instant::now());
+            let arrival = if automatic {
+                broker.submit_automatic_query(record.id, &sql, purpose, Instant::now())
+            } else {
+                broker.submit_query(record.id, &sql, purpose, Instant::now())
+            };
             if let Arrival::Held(card) = &arrival {
                 lock(&self.shared.waiters).insert(*card, sender);
                 lock(&self.shared.risky).insert(*card, risky);
@@ -1788,6 +1840,9 @@ where
             Arrival::Held(card) => card,
             Arrival::Ready(result) => return finished_client(result, false),
         };
+        if automatic {
+            self.shared.start_automatic();
+        }
         let signal = self.shared.wait_signal(card, receiver, context).await;
         let permit = match signal {
             Ok(Signal::Run(permit)) => permit,
@@ -1805,7 +1860,7 @@ where
                 return finished_client(error_text(Outcome::Cancelled, QUITTING), false);
             }
         };
-        self.execute_statement(record, call, sql, permit, context)
+        self.execute_statement(record, call, sql, permit, automatic, context)
             .await
     }
 
@@ -1815,6 +1870,7 @@ where
         call: ToolCall,
         sql: String,
         permit: RunPermit,
+        automatic: bool,
         context: &RequestContext<RoleServer>,
     ) -> Finished {
         let card = permit.card();
@@ -1890,6 +1946,27 @@ where
             })
             .collect();
         let rows = preview.rows.len();
+        if automatic {
+            // No result card: the text the user would have sent, with the
+            // columns hidden for this token, leaves at once.
+            let settled = {
+                let mut broker = lock(&self.shared.broker);
+                let now = Instant::now();
+                if broker.finish_running(permit, &text, rows, names, now) {
+                    broker.send_result(card, &text, now)
+                } else {
+                    None
+                }
+            };
+            return match settled {
+                Some(settled) => {
+                    let result = settled.result.clone();
+                    self.shared.deliver(Some(settled));
+                    finished_client(result, false)
+                }
+                None => self.closed_while_running(),
+            };
+        }
         lock(&self.shared.pending).insert(
             card,
             PendingQuery {
@@ -1905,19 +1982,24 @@ where
         if !finished {
             lock(&self.shared.waiters).remove(&card);
             lock(&self.shared.pending).remove(&card);
-            let quitting = lock(&self.shared.broker).is_quitting();
-            let text = if quitting { QUITTING } else { QUERY_DECLINED };
-            let outcome = if quitting {
-                Outcome::Cancelled
-            } else {
-                Outcome::Declined
-            };
-            return finished_client(error_text(outcome, text), false);
+            return self.closed_while_running();
         }
         finished_client(
             self.shared.wait_settled(card, receiver, context).await,
             false,
         )
+    }
+
+    /// The card closed while its statement ran: stopped, revoked or quitting.
+    fn closed_while_running(&self) -> Finished {
+        let quitting = lock(&self.shared.broker).is_quitting();
+        let text = if quitting { QUITTING } else { QUERY_DECLINED };
+        let outcome = if quitting {
+            Outcome::Cancelled
+        } else {
+            Outcome::Declined
+        };
+        finished_client(error_text(outcome, text), false)
     }
 
     fn decline_running(&self, card: CardId) -> Finished {
@@ -1936,6 +2018,18 @@ where
             None => finished_client(error_text(Outcome::Declined, QUERY_DECLINED), false),
         }
     }
+}
+
+/// Whether `sql` runs and sends its result without either card: the token's
+/// automatic mode is on, the statement only reads by
+/// [`crate::sql::reads_only`], and no password has to be asked for.
+fn runs_without_asking(
+    record: &TokenRecord,
+    sql: &str,
+    dialect: Option<SqlDialect>,
+    needs_password: bool,
+) -> bool {
+    record.auto_run_reads && !needs_password && crate::sql::reads_only(sql, dialect)
 }
 
 fn finished_error(name: &str, outcome: &'static str) -> Finished {
@@ -2029,7 +2123,10 @@ mod tests {
         TokenRegistry,
     };
     use super::{ListenState, McpEndpoint, UNAUTHORIZED, lock};
-    use crate::drivers::{ConnectionId, DriverResult, SecretString};
+    use crate::drivers::{
+        ConnectionConfig, ConnectionId, ConnectionProfile, DriverKind, DriverResult, SecretString,
+    };
+    use crate::mcp::{CardPlace, Outcome, QUERY_DECLINED};
     use jovru_core::async_trait;
     use jovru_secrets::{McpTokenAccount, McpTokenStore};
     use jovru_storage::ConfigRepository;
@@ -2091,6 +2188,13 @@ mod tests {
     }
 
     async fn listening() -> (McpEndpoint<MemoryVault>, SocketAddr, String) {
+        listening_on(temp_dir(), |_| {}).await
+    }
+
+    async fn listening_on(
+        dir: PathBuf,
+        edit: impl FnOnce(&mut TokenRecord),
+    ) -> (McpEndpoint<MemoryVault>, SocketAddr, String) {
         let token = crate::mcp::McpToken::generate().unwrap();
         let wire = token.expose_wire();
         let vault = MemoryVault::new();
@@ -2112,14 +2216,16 @@ mod tests {
             expires_unix_ms: None,
             tools: EnabledTools::default(),
             review: ReviewPolicy::EveryCall,
+            auto_run_reads: false,
             suspended: None,
         };
+        let mut record = record;
+        edit(&mut record);
         let settings = McpSettings {
             enabled: true,
             port: 1,
             tokens: vec![record],
         };
-        let dir = temp_dir();
         let registry = TokenRegistry::new(vault, DirectorySettings::new(&dir), settings);
         let endpoint = McpEndpoint::bind(dir, registry, 0).await;
         let addr = match endpoint.state() {
@@ -2336,5 +2442,112 @@ mod tests {
         assert!(raw.contains("search_objects"), "{raw}");
         assert!(!raw.contains("run_query"), "{raw}");
         endpoint.shutdown().await;
+    }
+
+    /// A token for a synthetic SQLite file with `run_query` and the
+    /// automatic mode on.
+    async fn automatic_fixture() -> (McpEndpoint<MemoryVault>, SocketAddr, String, PathBuf) {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fixture.sqlite");
+        std::fs::write(&file, b"").unwrap();
+        let repository = ConfigRepository::open(&dir).await.unwrap();
+        let profile = repository
+            .save(&ConnectionProfile {
+                id: ConnectionId::new(),
+                name: "Synthetic fixture".into(),
+                config: ConnectionConfig {
+                    driver: DriverKind::Sqlite,
+                    options: serde_json::json!({ "path": file.to_string_lossy() }),
+                },
+                remember_password: false,
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        repository.close().await;
+        let (endpoint, addr, wire) = listening_on(dir.clone(), |record| {
+            record.connection_id = profile.id;
+            record.connection_revision = profile.revision;
+            record.tools.run_query = true;
+            record.auto_run_reads = true;
+        })
+        .await;
+        (endpoint, addr, wire, dir)
+    }
+
+    fn run_query_request(addr: SocketAddr, wire: &str, sql: &str) -> String {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "run_query",
+                "arguments": { "sql": sql, "purpose": "fixture check" }
+            }
+        })
+        .to_string();
+        format!(
+            "POST /mcp HTTP/1.1
+Host: 127.0.0.1:{port}
+Accept: application/json, text/event-stream
+Content-Type: application/json
+Authorization: Bearer {wire}
+Connection: close
+Content-Length: {len}
+
+{body}",
+            port = addr.port(),
+            len = body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn an_automatic_read_runs_and_is_sent_without_a_card() {
+        let (endpoint, addr, wire, dir) = automatic_fixture().await;
+        let raw = round_trip(
+            addr,
+            &run_query_request(addr, &wire, "SELECT 41 + 1 AS answer"),
+        )
+        .await;
+        assert_eq!(status_of(&raw), 200, "{raw}");
+        assert!(raw.contains("answer"), "{raw}");
+        assert!(raw.contains("42"), "{raw}");
+        assert!(!raw.contains("declined"), "{raw}");
+        assert!(endpoint.cards().is_empty());
+        let activity = endpoint.activity();
+        let last = activity.last().expect("the query is in Activity");
+        assert_eq!(last.outcome, Outcome::Sent);
+        assert!(last.automatic);
+        endpoint.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_statement_that_writes_still_waits_for_both_approvals() {
+        let (endpoint, addr, wire, dir) = automatic_fixture().await;
+        let request = run_query_request(addr, &wire, "CREATE TABLE made_by_client (x INTEGER)");
+        let call = tokio::spawn(async move { round_trip(addr, &request).await });
+        let mut cards = Vec::new();
+        for _ in 0..100 {
+            cards = endpoint.cards();
+            if !cards.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(cards.len(), 1, "one statement card");
+        let card = &cards[0];
+        assert!(!card.automatic);
+        assert!(matches!(card.place, CardPlace::Front { .. }));
+        assert!(endpoint.decline(card.id));
+        let raw = call.await.unwrap();
+        assert_eq!(status_of(&raw), 200, "{raw}");
+        assert!(raw.contains(QUERY_DECLINED), "{raw}");
+        let last = endpoint.activity().last().cloned().expect("Activity row");
+        assert_eq!(last.outcome, Outcome::Declined);
+        assert!(!last.automatic);
+        endpoint.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

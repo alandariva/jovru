@@ -175,7 +175,9 @@ An MCP client is a second destination for the same tools
 (D-0042). The server
 binds the loopback address only and accepts the token only as a bearer.
 An answer leaves only through the MCP section's approval. `run_query`
-still needs both approvals. Cache text follows the token's review mode.
+still needs both approvals, except for statements `jovru::sql::reads_only`
+accepts on a token whose automatic mode the user turned on and confirmed
+(D-0042, amended 2026-12-02). Cache text follows the token's review mode.
 Nothing here sends a prompt to a provider. The in-app assistant still
 sends its requests to the provider the user chose, under the rules above.
 

@@ -43,6 +43,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+mod cluster;
 mod copy_menu;
 mod editing;
 mod export;
@@ -62,6 +63,9 @@ enum ResultView {
 
 pub struct Workspace {
     input: Option<ResolvedConnection>,
+    /// The classic cluster of a Databricks connection, with its state and
+    /// **Start** or **Stop**; `None` for any other connection.
+    cluster: Option<Entity<cluster::ClusterControl>>,
     /// The application runs the demo: a tab without a connection runs on
     /// sample data. Otherwise such a tab asks for a connection.
     demo: bool,
@@ -374,6 +378,7 @@ impl Workspace {
         let demo = demo::enabled();
         let mut workspace = Self {
             input: None,
+            cluster: None,
             demo,
             stale_session: false,
             transactions: false,
@@ -2136,7 +2141,10 @@ impl Workspace {
                     )
                     .child(divider())
                     .child(self.connection_menu(cx))
-                    .child(self.timeout_menu(cx)),
+                    .child(self.timeout_menu(cx))
+                    .when_some(self.cluster.clone(), |s, cluster| {
+                        s.child(divider()).child(cluster)
+                    }),
             )
             .child(
                 row()
@@ -4061,6 +4069,7 @@ impl Workspace {
             self.abandon_run();
             self.drop_assistant_session();
             self.input = None;
+            self.cluster = None;
             self.sql_editor
                 .update(cx, |editor, _| editor.set_connection(None));
             self.results.clear();
@@ -4397,6 +4406,7 @@ impl Workspace {
             self.dialect = descriptor.display_name.clone().into();
             self.transactions = descriptor.capabilities.transactions;
         }
+        self.cluster = cluster::control_for(input, cx);
         self.database = input.config.options["database"]
             .as_str()
             .or(input.config.options["defaultCatalog"].as_str())

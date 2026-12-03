@@ -18,6 +18,7 @@ use tokio::sync::watch;
 
 use super::registry::ReviewPolicy;
 use super::token::McpTokenId;
+use crate::automation::UtcMillis;
 
 /// How long the user has to answer the card that is at the front.
 pub const DECISION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -169,6 +170,8 @@ pub struct CardSnapshot {
     /// Declines of this exact statement since the broker was created, not
     /// counting this card. Zero for a cache card.
     pub prior_declines: u32,
+    /// Started by the token's automatic mode: no decision waits on it.
+    pub automatic: bool,
     pub content: CardContent,
 }
 
@@ -279,9 +282,14 @@ pub struct ActivityEntry {
     /// Byte length of the text the client received, or 0 when there was none.
     pub byte_length: usize,
     pub at: Instant,
+    /// The wall-clock time the row was written, for the time Activity shows.
+    pub logged_at: UtcMillis,
     pub arguments: String,
     pub purpose: String,
     pub answer: String,
+    /// A read-only statement the token's automatic mode ran and sent
+    /// without a card.
+    pub automatic: bool,
 }
 
 impl fmt::Debug for ActivityEntry {
@@ -292,6 +300,8 @@ impl fmt::Debug for ActivityEntry {
             .field("outcome", &self.outcome)
             .field("byte_length", &self.byte_length)
             .field("at", &self.at)
+            .field("logged_at", &self.logged_at)
+            .field("automatic", &self.automatic)
             .field("arguments", &REDACTED)
             .field("purpose", &REDACTED)
             .field("answer", &REDACTED)
@@ -321,6 +331,9 @@ struct Card {
     preview_text: String,
     row_count: usize,
     hidden: BTreeSet<String>,
+    /// Runs and sends its result without a decision; see
+    /// [`Broker::submit_automatic_query`].
+    automatic: bool,
 }
 
 impl Card {
@@ -337,10 +350,11 @@ impl Card {
             preview_text: String::new(),
             row_count: 0,
             hidden: BTreeSet::new(),
+            automatic: false,
         }
     }
 
-    fn query(id: CardId, sql: &str, purpose: &str, prior_declines: u32) -> Self {
+    fn query(id: CardId, sql: &str, purpose: &str, prior_declines: u32, automatic: bool) -> Self {
         Self {
             id,
             tool: ToolName::RunQuery,
@@ -353,6 +367,7 @@ impl Card {
             preview_text: String::new(),
             row_count: 0,
             hidden: BTreeSet::new(),
+            automatic,
         }
     }
 
@@ -387,6 +402,7 @@ impl Card {
             tool: self.tool,
             place,
             prior_declines: self.prior_declines,
+            automatic: self.automatic,
             content,
         }
     }
@@ -414,6 +430,7 @@ struct TokenState {
 }
 
 struct Record<'a> {
+    automatic: bool,
     token: McpTokenId,
     tool: ToolName,
     outcome: Outcome,
@@ -519,6 +536,7 @@ impl Broker {
                 purpose: "",
                 answer,
                 response: Some(answer),
+                automatic: false,
                 at: now,
             });
             self.changed();
@@ -542,6 +560,58 @@ impl Broker {
         purpose: &str,
         now: Instant,
     ) -> Arrival {
+        self.submit_statement(token, sql, purpose, false, now)
+    }
+
+    /// A statement the token's automatic mode lets run without either
+    /// card. It queues like [`Self::submit_query`] (and is refused or busy
+    /// the same way), but it never waits for a decision: when it reaches
+    /// the front, [`Self::start_automatic`] hands out its permit, and its
+    /// result is sent with [`Self::send_result`] as soon as it ran. The
+    /// caller decides whether the statement qualifies.
+    pub fn submit_automatic_query(
+        &mut self,
+        token: McpTokenId,
+        sql: &str,
+        purpose: &str,
+        now: Instant,
+    ) -> Arrival {
+        self.submit_statement(token, sql, purpose, true, now)
+    }
+
+    /// Moves every automatic statement card at the front of its token's
+    /// queue to [`CardPlace::Running`] and returns their permits. Call it
+    /// after a submission and after any card closes.
+    #[must_use]
+    pub fn start_automatic(&mut self) -> Vec<RunPermit> {
+        let mut permits = Vec::new();
+        for state in self.tokens.values_mut() {
+            let Some(front) = state.cards.front_mut() else {
+                continue;
+            };
+            if front.automatic
+                && front.tool == ToolName::RunQuery
+                && matches!(front.phase, Phase::WaitingInLine)
+            {
+                front.phase = Phase::Running;
+                permits.push(RunPermit { card: front.id });
+            }
+        }
+        permits.sort_by_key(|permit| permit.card);
+        if !permits.is_empty() {
+            self.changed();
+        }
+        permits
+    }
+
+    fn submit_statement(
+        &mut self,
+        token: McpTokenId,
+        sql: &str,
+        purpose: &str,
+        automatic: bool,
+        now: Instant,
+    ) -> Arrival {
         if let Some(arrival) = self.refuse_now(token, ToolName::RunQuery, sql, purpose, "", now) {
             return arrival;
         }
@@ -554,12 +624,13 @@ impl Broker {
                 purpose,
                 answer: QUERY_BUSY,
                 response: Some(QUERY_BUSY),
+                automatic: false,
                 at: now,
             });
         }
         let prior = self.prior_declines(token, sql);
         let id = self.allocate();
-        let card_id = self.enqueue(token, Card::query(id, sql, purpose, prior), now);
+        let card_id = self.enqueue(token, Card::query(id, sql, purpose, prior, automatic), now);
         self.changed();
         Arrival::Held(card_id)
     }
@@ -715,6 +786,7 @@ impl Broker {
             purpose: card.purpose.as_str(),
             answer,
             response: None,
+            automatic: card.automatic,
             at: now,
         });
         self.changed();
@@ -869,6 +941,7 @@ impl Broker {
             purpose,
             answer: retained,
             response: Some(text),
+            automatic: false,
             at: now,
         }))
     }
@@ -925,7 +998,7 @@ impl Broker {
         let id = card.id;
         {
             let state = self.tokens.entry(token).or_default();
-            card.phase = if state.cards.is_empty() {
+            card.phase = if state.cards.is_empty() && !card.automatic {
                 Phase::Deciding {
                     deadline: deadline_after(now),
                 }
@@ -956,6 +1029,7 @@ impl Broker {
             purpose: card.purpose.as_str(),
             answer,
             response: Some(text),
+            automatic: card.automatic,
             at: now,
         });
         Some(settled(
@@ -987,6 +1061,7 @@ impl Broker {
             purpose: "",
             answer: card.answer.as_str(),
             response: Some(response.as_str()),
+            automatic: card.automatic,
             at: now,
         });
         self.changed();
@@ -1021,6 +1096,7 @@ impl Broker {
             purpose: card.purpose.as_str(),
             answer: QUERY_DECLINED,
             response: Some(QUERY_DECLINED),
+            automatic: card.automatic,
             at: now,
         });
         self.changed();
@@ -1050,6 +1126,7 @@ impl Broker {
             purpose: card.purpose.as_str(),
             answer: text,
             response: Some(text),
+            automatic: card.automatic,
             at: now,
         });
         self.changed();
@@ -1082,6 +1159,7 @@ impl Broker {
             purpose: card.purpose.as_str(),
             answer,
             response: Some(text),
+            automatic: card.automatic,
             at: now,
         });
         Some(settled(
@@ -1133,9 +1211,11 @@ impl Broker {
             outcome: call.outcome,
             byte_length: call.response.map(str::len).unwrap_or(0),
             at: call.at,
+            logged_at: UtcMillis::now(),
             arguments: call.arguments.to_owned(),
             purpose: call.purpose.to_owned(),
             answer: call.answer.to_owned(),
+            automatic: call.automatic,
         });
         if self.activity.len() > ACTIVITY_LIMIT {
             let overflow = self.activity.len() - ACTIVITY_LIMIT;
@@ -1200,7 +1280,9 @@ fn start_front(cards: &mut VecDeque<Card>, now: Instant) {
     let Some(front) = cards.front_mut() else {
         return;
     };
-    if matches!(front.phase, Phase::WaitingInLine) {
+    // An automatic statement does not wait for a decision: it stays in line
+    // until `Broker::start_automatic` runs it.
+    if matches!(front.phase, Phase::WaitingInLine) && !front.automatic {
         front.phase = Phase::Deciding {
             deadline: deadline_after(now),
         };
@@ -1414,6 +1496,8 @@ mod tests {
         assert_eq!(broker.activity()[0].arguments, "pattern *order*");
         assert_eq!(broker.activity()[0].answer, answer);
         assert_eq!(broker.activity()[0].at, now);
+        let logged = broker.activity()[0].logged_at.0;
+        assert!(logged > 0 && logged <= UtcMillis::now().0, "{logged}");
     }
 
     #[test]
@@ -1552,6 +1636,80 @@ mod tests {
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].card, behind);
         assert_eq!(response(&closed[0].result).text, DECISION_TIMED_OUT);
+    }
+
+    #[test]
+    fn an_automatic_statement_waits_its_turn_runs_without_a_decision_and_is_logged() {
+        let mut broker = Broker::new();
+        let now = Instant::now();
+        let token = token_id("abcdefghij");
+        let cache = held(broker.submit_cache(
+            token,
+            ToolName::SearchObjects,
+            ReviewPolicy::EveryCall,
+            "pattern",
+            "answer",
+            now,
+        ));
+        let card = held(broker.submit_automatic_query(token, "select 1", "count", now));
+        // Behind a cache card: no permit, no deadline, no decision to make.
+        assert!(broker.start_automatic().is_empty());
+        let snapshot = broker.cards().into_iter().find(|c| c.id == card).unwrap();
+        assert!(snapshot.automatic);
+        assert_eq!(snapshot.place, CardPlace::WaitingInLine);
+        assert!(broker.decline(card, now).is_none());
+        assert!(broker.approve_statement(card).is_none());
+
+        assert!(broker.send(cache, now).is_some());
+        // At the front it stays in line until `start_automatic`, and never expires.
+        assert!(broker.expire(now + DECISION_TIMEOUT * 2).is_empty());
+        let permits = broker.start_automatic();
+        assert_eq!(permits.len(), 1);
+        assert_eq!(permits[0].card(), card);
+        assert!(broker.start_automatic().is_empty());
+        assert_eq!(broker.cards()[0].place, CardPlace::Running);
+
+        // Busy like any open query.
+        let busy = ready(broker.submit_query(token, "select 2", "again", now));
+        assert_eq!(busy.outcome, Outcome::Busy);
+
+        assert!(broker.finish_running(
+            permits[0],
+            "one
+1",
+            1,
+            Vec::new(),
+            now
+        ));
+        let sent = broker
+            .send_result(
+                card, "one
+1", now,
+            )
+            .unwrap();
+        assert_eq!(sent.result.outcome, Outcome::Sent);
+        assert!(broker.cards().is_empty());
+        let last = broker.activity().last().unwrap();
+        assert!(last.automatic);
+        assert_eq!(last.outcome, Outcome::Sent);
+        assert!(!broker.activity()[0].automatic);
+    }
+
+    #[test]
+    fn a_running_automatic_statement_can_be_stopped() {
+        let mut broker = Broker::new();
+        let now = Instant::now();
+        let token = token_id("abcdefghij");
+        let card = held(broker.submit_automatic_query(token, "select 1", "", now));
+        assert_eq!(broker.cards()[0].place, CardPlace::WaitingInLine);
+        let permits = broker.start_automatic();
+        assert_eq!(permits.len(), 1);
+        let stopped = broker.stop(card, now).unwrap();
+        assert_eq!(stopped.result.outcome, Outcome::Declined);
+        assert!(!broker.finish_running(permits[0], "", 0, Vec::new(), now));
+        // Stop is not a decline of the statement.
+        let next = held(broker.submit_query(token, "select 1", "", now));
+        assert_eq!(prior(&broker, next), 0);
     }
 
     #[test]

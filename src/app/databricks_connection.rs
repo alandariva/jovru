@@ -540,14 +540,14 @@ impl Render for DatabricksForm {
             Discovery::Failed(message) => Some(Feedback::new(Tone::Error, message.clone())),
         };
         column().gap_3()
-            .child(column().gap_1().child(label(tr!("Databricks CLI profile"))).child(Select::new(&self.profile).w_full().disabled(self.disabled).placeholder(tr!("Select a CLI profile")).accessibility_label(tr!("Databricks CLI profile"))))
+            .child(column().gap_1().child(label(tr!("Databricks CLI profile"))).child(Select::new(&self.profile).w_full().highlight_matches(true).disabled(self.disabled).placeholder(tr!("Select a CLI profile")).accessibility_label(tr!("Databricks CLI profile"))))
             .child(button("load-databricks-profiles",I::RefreshCw,if matches!(self.profile_discovery,Discovery::Loading{..}) { tr!("Cancel loading") } else { tr!("Load CLI profiles") })
                 .when(self.disabled,|s|s.opacity(0.5).cursor_default()).on_click(cx.listener(|this,_,window,cx|this.discover_profiles(window,cx))))
             .when_some(profile_status, |s,status| s.child(feedback_line(&status).id("profile-discovery-status").role(if status.tone == Tone::Error { Role::Alert } else { Role::Status }).aria_label(status.text)))
 
             .child(column().gap_1().child(label(tr!("Compute type"))).child(Select::new(&self.kind_select).w_full().disabled(self.disabled).accessibility_label(tr!("Compute type"))))
             .child(column().gap_1().child(label(if self.kind == ComputeKind::Cluster { tr!("Classic cluster") } else { tr!("SQL Warehouse") }))
-                .child(Select::new(&self.resource_select).w_full().disabled(self.disabled).cleanable(true).placeholder(tr!("Select compute")).accessibility_label(tr!("Selected compute"))))
+                .child(Select::new(&self.resource_select).w_full().highlight_matches(true).disabled(self.disabled).cleanable(true).placeholder(tr!("Select compute")).accessibility_label(tr!("Selected compute"))))
             .child(button("load-databricks-compute", I::RefreshCw, if matches!(self.discovery, Discovery::Loading { .. }) { tr!("Cancel loading") } else { tr!("Load compute") })
                 .when(self.disabled, |s| s.opacity(0.5).cursor_default()).on_click(cx.listener(|this,_,window,cx| this.discover(window,cx))))
             .child(feedback_line(&status).id("compute-discovery-status").role(if status.tone == Tone::Error { Role::Alert } else { Role::Status }).aria_label(status.text))

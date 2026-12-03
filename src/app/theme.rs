@@ -133,6 +133,7 @@ pub(super) fn apply(choice: ThemeChoice, window: Option<&Window>, cx: &mut App) 
         theme.colors.list = rgb(c.tree_bg).into();
         theme.colors.list_hover = rgb(c.tree_hover).into();
         theme.colors.list_active = rgb(c.tree_selection).into();
+        theme.colors.list_highlight_foreground = rgb(c.mint).into();
         theme.caret = rgb(editor.editor_caret).into();
         theme.selection = rgb(editor.editor_selection).into();
         theme.scrollbar = painted("scrollbar.background", c.scrollbar_bg);

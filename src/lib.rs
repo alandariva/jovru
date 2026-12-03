@@ -9,6 +9,7 @@ pub mod automation;
 pub mod backend;
 pub mod cell_format;
 pub mod closed_tabs;
+pub mod cluster_watch;
 pub mod column_layout;
 pub mod column_search;
 pub mod connection_appearance;

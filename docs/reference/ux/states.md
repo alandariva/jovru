@@ -10,6 +10,11 @@ dialog. **Load compute** explicitly refreshes a searchable, virtualized select,
 shows loading time and can be cancelled. Refreshing never changes the selection
 silently. An unavailable saved resource remains labelled until changed by the
 user. Discovery and connection testing never start classic compute.
+A query tab on a classic cluster shows the cluster's name and state in its
+toolbar (amber while it starts or stops, with a spinner while the tab
+follows it) and offers **Start** when it is stopped and **Stop**, after a
+confirmation, when it runs or is starting; a refresh button reads the state
+again. Only these clicks start or stop it.
 The CLI profile is a searchable select as well. **Load CLI profiles** refreshes
 the names/hosts using the CLI without signing in to all profiles. Its saved
 selection survives failures; choosing a new profile clears the compute selection.

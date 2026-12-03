@@ -205,6 +205,19 @@ Catalog REST without opening a SQL session or starting compute. Jobs clusters,
 non-warehouse serverless compute and OAuth implemented inside the app remain
 out of scope. A stopped classic cluster reports an actionable error.
 
+A query tab on a classic cluster reads the cluster's state once
+(`clusters/get`) and shows it in the toolbar, with its `state_message` when
+Databricks gives one. Tabs on the same profile, CLI and cluster share that
+state. **Start** (`clusters/start`) and **Stop** (`clusters/delete`, which
+terminates the cluster and keeps its configuration) are sent only on the
+user's click, and **Stop** asks first, since it ends the cluster for
+everyone using it. After either, the tab reads the state every 30 seconds
+until the cluster runs (`RUNNING`, `RESIZING`) or is stopped (`TERMINATED`,
+`ERROR`); a start that ends stopped is reported as failed, and a watch that
+does not settle within an hour stops reading. Each request is cancellable
+and limited to 60 seconds. Discovery, connection tests and runs never start
+or stop a cluster (D-0005).
+
 A request the REST API rejects (any endpoint: statements, metadata,
 compute, contexts) keeps Databricks' whole `message`, verbatim, as the
 error's message, and `HTTP <status> · <error_code>` as the server's code,
